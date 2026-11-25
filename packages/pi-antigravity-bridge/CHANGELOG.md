@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- Mid-tool-loop auto-compaction no longer waits for a parked Antigravity turn on ACP or stream-json. A failed or cancelled summary leaves the old conversation available for late tool delivery; successful compaction discards old bridge state and starts a fresh conversation with the summary and retained tool result, even when a different model summarized. An ACP sync handoff that hits quota before settling retries with the summary and can still commit a fresh checkpoint.
+
 ## [1.15.1] - 2026-11-25
 
 ### Fixed
