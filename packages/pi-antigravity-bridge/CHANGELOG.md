@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- The display-only `antigravity` replay wrapper is no longer declared to models or listed in codemode's catalog of callable tools. It stayed in every model's tool list (empty description, internal `key` argument) for every provider, costing prompt tokens and inviting fabricated calls. It remains active so the provider's replay calls still execute and render.
+
 ## [1.16.1] - 2026-11-28
 
 ### Fixed
