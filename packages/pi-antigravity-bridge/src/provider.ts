@@ -670,6 +670,10 @@ export interface NativeDisplayEvent {
 	callId?: string;
 	path?: string;
 	command?: string;
+	cwd?: string;
+	query?: string;
+	startLine?: number;
+	endLine?: number;
 	output?: string;
 	diff?: string;
 }
@@ -1649,7 +1653,143 @@ function emitToolUse(
  *  disk (observed live: edit_file, create_file, write_file on agy 1.5.11).
  *  Read/execute tools also match the arg-shape heuristic but produce no diff
  *  (unchanged content), so the gate avoids mislabeling them as edits. */
-const ACP_EDIT_TOOLS = new Set(["edit_file", "create_file", "write_to_file", "write_file"]);
+const ACP_EDIT_TOOLS = new Set([
+	"edit_file",
+	"create_file",
+	"write_to_file",
+	"write_file",
+	"replace_file",
+	"replace_file_content",
+	"multi_replace_file_content",
+]);
+
+/** Native local ACP file/directory tools whose known path keys map to local
+ *  filesystem paths. External MCP tools are excluded so arbitrary args like
+ *  `profile` or `file_content` are never turned into cwd-relative paths. */
+const ACP_FILE_TOOLS = new Set([
+	...ACP_EDIT_TOOLS,
+	"read_file",
+	"view_file",
+	"view_file_outline",
+	"view_code_item",
+	"list_dir",
+	"grep_search",
+	"find_by_name",
+]);
+
+const ACP_PATH_KEYS = [
+	"path",
+	"Path",
+	"file_path",
+	"FilePath",
+	"AbsolutePath",
+	"absolute_path",
+	"TargetFile",
+	"target_file",
+	"DirectoryPath",
+	"directory",
+	"Directory",
+	"SearchPath",
+	"search_path",
+	"SearchDirectory",
+	"search_directory",
+] as const;
+
+const ACP_COMMAND_TOOLS = new Set(["run_command", "execute"]);
+const ACP_COMMAND_KEYS = ["CommandLine", "command_line", "command"] as const;
+const ACP_CWD_KEYS = ["Cwd", "cwd"] as const;
+const ACP_QUERY_TOOLS = new Set(["search_web", "grep_search", "find_by_name"]);
+const ACP_QUERY_KEYS = ["query", "Query", "pattern", "Pattern"] as const;
+const ACP_FIND_QUERY_KEYS = [...ACP_QUERY_KEYS, "glob", "Glob", "name", "Name"] as const;
+const ACP_READ_RANGE_TOOLS = new Set(["read_file", "view_file"]);
+const ACP_START_LINE_KEYS = ["StartLine", "start_line", "startLine"] as const;
+const ACP_END_LINE_KEYS = ["EndLine", "end_line", "endLine"] as const;
+
+function acpPosIntArg(rec: Record<string, unknown>, keys: readonly string[]): number | undefined {
+	for (const k of keys) {
+		const v = rec[k];
+		if (typeof v === "number" && Number.isInteger(v) && v > 0) return v;
+	}
+	return undefined;
+}
+
+/** Bridge callId arg of an MCP tool call (bridge_poll_result requires it). */
+function callIdArg(args: Record<string, unknown>): string | undefined {
+	const v = args.callId;
+	return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** Extract allowlisted local path, command, cwd, read line range, and search
+ *  query metadata from an ACP native tool call's arguments. External MCP tools
+ *  skip local metadata mapping so foreign keys like `profile` or `file_content`
+ *  never become local file paths. Exact path and query strings are preserved. */
+function acpNativeMeta(
+	name: string,
+	args: Record<string, unknown> | undefined,
+	cwd: string,
+	mcpServer: string | undefined,
+	diffPath?: string,
+): {
+	resolvedFile?: string;
+	command?: string;
+	commandCwd?: string;
+	query?: string;
+	startLine?: number;
+	endLine?: number;
+} {
+	const rec = args ?? {};
+	const isLocal = !mcpServer;
+	let rawFile: string | undefined;
+	if (isLocal && ACP_FILE_TOOLS.has(name)) {
+		for (const k of ACP_PATH_KEYS) {
+			const v = rec[k];
+			if (typeof v === "string" && v.length > 0) {
+				rawFile = v;
+				break;
+			}
+		}
+	}
+	const resolvedFile =
+		diffPath ?? (rawFile ? (path.isAbsolute(rawFile) ? rawFile : path.resolve(cwd, rawFile)) : undefined);
+	let command: string | undefined;
+	let commandCwd: string | undefined;
+	if (isLocal && ACP_COMMAND_TOOLS.has(name)) {
+		for (const k of ACP_COMMAND_KEYS) {
+			const v = rec[k];
+			if (typeof v === "string" && v.length > 0) {
+				command = v;
+				break;
+			}
+		}
+		if (command !== undefined) {
+			for (const k of ACP_CWD_KEYS) {
+				const v = rec[k];
+				if (typeof v === "string" && v.length > 0) {
+					commandCwd = path.isAbsolute(v) ? v : path.resolve(cwd, v);
+					break;
+				}
+			}
+		}
+	}
+	let query: string | undefined;
+	if (isLocal && ACP_QUERY_TOOLS.has(name)) {
+		const queryKeys = name === "find_by_name" ? ACP_FIND_QUERY_KEYS : ACP_QUERY_KEYS;
+		for (const k of queryKeys) {
+			const v = rec[k];
+			if (typeof v === "string" && v.length > 0) {
+				query = v;
+				break;
+			}
+		}
+	}
+	let startLine: number | undefined;
+	let endLine: number | undefined;
+	if (isLocal && ACP_READ_RANGE_TOOLS.has(name)) {
+		startLine = acpPosIntArg(rec, ACP_START_LINE_KEYS);
+		endLine = acpPosIntArg(rec, ACP_END_LINE_KEYS);
+	}
+	return { resolvedFile, command, commandCwd, query, startLine, endLine };
+}
 
 export function consumeActivity(
 	stream: AssistantMessageEventStream,
@@ -1688,21 +1828,6 @@ export function consumeActivity(
 			}
 			if (looksBackgroundNativeCall(activity.args)) feats.onBackgroundArg?.(activity.args);
 			return "continue";
-/** Bridge callId arg of an MCP tool call (bridge_poll_result requires it). */
-function callIdArg(args: Record<string, unknown>): string | undefined {
-	const v = args.callId;
-	return typeof v === "string" && v.length > 0 ? v : undefined;
-}
-
-/** File-path argument of an ACP edit tool (observed: `file_path`); other
- *  tool kinds (execute, read) don't carry one. Returns undefined for
- *  non-edit tools. */
-function acpEditFileArg(args: Record<string, unknown>): string | undefined {
-	for (const [k, v] of Object.entries(args)) {
-		if (typeof v === "string" && v.trim() && /file|path/i.test(k)) return v;
-	}
-	return undefined;
-}
 
 		case "tool_done": {
 			// Gate C (ACP): the server already executed the tool; nothing parks.
@@ -1714,29 +1839,35 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 			//      output the stream-json engine produces, one readFileSync.
 			if (feats.engine === "acp") {
 				const d = activity.diff;
-				const editFile = ACP_EDIT_TOOLS.has(activity.name) ? acpEditFileArg(activity.args) : undefined;
-				const file = d?.path ?? (editFile ? (path.isAbsolute(editFile) ? editFile : path.resolve(cwd, editFile)) : undefined);
+				const { resolvedFile, command, commandCwd, query, startLine, endLine } = acpNativeMeta(
+					activity.name,
+					activity.args,
+					cwd,
+					activity.mcpServer,
+					d?.path,
+				);
+				const isEdit = !activity.mcpServer && ACP_EDIT_TOOLS.has(activity.name);
+				const editFile = d?.path ?? (isEdit ? resolvedFile : undefined);
 				let diffText = d ? formatInlineDiff(d.oldText ?? "", d.newText) : undefined;
-				if (!d && file) {
+				if (!d && editFile) {
 					let disk = "";
 					try {
-						disk = fs.readFileSync(file, "utf8");
+						disk = fs.readFileSync(editFile, "utf8");
 					} catch {
 						/* deleted or unreadable: diffEdit degrades to a summary */
 					}
-					diffText = diffCtx.diffEdit(file, disk).text;
+					diffText = diffCtx.diffEdit(editFile, disk).text;
 				}
-				const command = ["CommandLine", "command_line", "command"].map((k) => activity.args[k]).find((v): v is string => typeof v === "string" && v.length > 0);
 				let displayed = false;
 				try {
 					if (feats.onNativeEvent) {
-						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: file, command, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
+						feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "completed", path: resolvedFile, command, cwd: commandCwd, query, startLine, endLine, output: activity.output, diff: diffText, callId: callIdArg(activity.args) });
 						displayed = true;
 					}
 				} catch { /* A stale renderer must never fail the model turn. */ }
 				if (displayed) return "continue";
-				if (file) {
-					appendThinking(stream, blocks, `[agy edit: ${path.basename(file)}]\n`);
+				if (editFile) {
+					appendThinking(stream, blocks, `[agy edit: ${path.basename(editFile)}]\n`);
 					if (diffText) appendThinking(stream, blocks, `${diffText}\n`);
 				} else {
 					appendThinking(stream, blocks, `[agy tool: ${activity.name}]\n`);
@@ -1797,7 +1928,25 @@ function acpEditFileArg(args: Record<string, unknown>): string | undefined {
 		case "tool_error":
 			if (feats.engine === "acp" && feats.onNativeEvent) {
 				try {
-					feats.onNativeEvent({ name: activity.name, mcpServer: activity.mcpServer, status: "failed", output: activity.message });
+					const { resolvedFile, command, commandCwd, query, startLine, endLine } = acpNativeMeta(
+						activity.name,
+						activity.args,
+						cwd,
+						activity.mcpServer,
+					);
+					feats.onNativeEvent({
+						name: activity.name,
+						mcpServer: activity.mcpServer,
+						status: "failed",
+						path: resolvedFile,
+						command,
+						cwd: commandCwd,
+						query,
+						startLine,
+						endLine,
+						output: activity.message,
+						callId: activity.args ? callIdArg(activity.args) : undefined,
+					});
 					return "continue";
 				} catch { /* Fall back to a thinking label. */ }
 			}

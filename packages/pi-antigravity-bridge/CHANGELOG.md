@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- ACP native tool activity (`read_file`, `search_web`, `edit_file`, `write_file`, `run_command`, etc.) is now preserved across Pi compaction and session rotation. Previously `agy-native-event` custom entries dropped file paths/queries on non-edit calls and were ignored by Pi compaction, so a mid-turn compaction after a large native read batch could leave no record of those reads; once `rotateSessionOnCompaction()` cleared the binding, the next Antigravity turn started a fresh conversation and could re-read them. ACP now records the resolved `path`, `cwd`, `query`, and read line ranges on `agy-native-event` (for both completed and failed local native calls), and `session_before_compact` / `compaction:prepare` projects native activity since the last compaction into synthetic tool call/result messages and idempotent two-pass recomputation for sibling compaction extensions. When the summarizer is identified as `agy` stream-json at injection time, the projection is sized to the room left in each summary request (history and split-turn prefix), measured with Pi's own `serializeConversation()`; ACP and non-Antigravity summarizers use the general projection limits instead of the stream-json request cap. Each projected successful local native read, edit, or write with a captured path adds that path verbatim to Pi's `fileOps`; successful edits/writes omitted by the budget still add theirs, so Pi's file lists never show an edited path as read-only under the same spelling.
+
 ## [1.17.1] - 2026-11-29
 
 ### Fixed

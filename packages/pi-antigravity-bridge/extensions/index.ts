@@ -40,6 +40,8 @@ import type { SessionStore } from "../src/sessions.js";
 import {
 	APPROVAL_PARK_MS,
 	POLL_TOOL_NAME,
+	STREAM_JSON_PROMPT_CAP,
+	STREAM_JSON_PROMPT_MARGIN,
 	ToolRoundTrips,
 	WrapperReplay,
 	createStreamSimple,
@@ -50,6 +52,13 @@ import {
 	sessionKey,
 	type NativeDisplayEvent,
 } from "../src/provider.js";
+import {
+	COMPACTION_PREPARE_EVENT,
+	injectNativeEventsForCompaction,
+	streamJsonNativeBudgets,
+	type BranchEntryLike,
+	type CompactionPreparationLike,
+} from "../src/compaction-native.js";
 import { handoffToast } from "../src/handoff-toast.js";
 import { PollRunFolder, type PollRunData } from "../src/poll-fold.js";
 import {
@@ -425,11 +434,11 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 			// display text). The name is NOT a fallback here - it rendered "ls ls"
 			// duplication whenever the event carried neither path nor command.
 			const firstLine = (value: string | undefined): string | undefined => value?.split(/\r?\n/, 1)[0].trim() || undefined;
-			const detail = event?.path ? path.basename(event.path) : firstLine(event?.command) ?? firstLine(event?.output);
+			const detail = event?.path ? path.basename(event.path) : firstLine(event?.command) ?? firstLine(event?.query) ?? firstLine(event?.output);
 			const status = event?.status === "failed" ? theme.fg("error", "✗") : theme.fg("success", "✓");
 			const lines = [`${status} ${theme.fg("toolTitle", event?.name ?? "Antigravity")}${detail ? ` ${theme.fg("muted", detail.slice(0, 160))}` : ""}`];
 			if (expanded) {
-				if (event?.path) lines.push(theme.fg("dim", event.path));
+				if (event?.path) lines.push(theme.fg("dim", event.path.slice(0, 1000)));
 				if (event?.diff) {
 					for (const line of event.diff.split("\n")) {
 						const color = line.startsWith("+") ? "toolDiffAdded" : line.startsWith("-") ? "toolDiffRemoved" : "toolDiffContext";
@@ -491,11 +500,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		pendingNativeTools = Math.max(0, pendingNativeTools - 1);
 		if (pendingNativeTools === 0) activeUi?.setStatus("agy-native", undefined);
 		// Bound persisted session size; the ACP result and diff may be megabytes.
+		// Preserve exact `path` identity (truncating only display text above).
 		pi.appendEntry<NativeDisplayEvent>("agy-native-event", {
 			...event,
 			output: event.output?.slice(0, 4000),
 			diff: event.diff?.slice(0, 12000),
 			command: event.command?.slice(0, 500),
+			query: event.query?.slice(0, 500),
 		});
 	};
 	// Native re-exec only emits for builtins actually active in the session;
@@ -642,10 +653,13 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 		});
 		backgroundWatchers.set(conversationId, handle);
 	};
+	type ModelRef = { api?: string; provider?: string };
+	let activeModel: ModelRef | undefined;
 	// Reload resume: pi wipes extension module state on /new, /resume, /fork
 	// and /reload while the agy-side task keeps running. Armed records without
 	// a settled twin re-arm; the settled record prevents any double wake.
 	pi.on("session_start", (event, ctx) => {
+		activeModel = ctx.model;
 		try {
 			const records: Array<{ customType: string; data: unknown }> = [];
 			for (const e of ctx.sessionManager.getEntries()) {
@@ -671,10 +685,77 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// compaction summary once (even when config.digest is disabled).
 	const pendingCompactionHandoff = new Set<string>();
 	pi.on("session_shutdown", () => {
+		activeModel = undefined;
 		backgroundWatchDisposed = true;
 		for (const handle of backgroundWatchers.values()) handle.stop();
 		backgroundWatchers.clear();
 		pendingCompactionHandoff.clear();
+	});
+	const usesStreamJsonTransport = (model: ModelRef | undefined): boolean => {
+		if (engine === "acp") return false;
+		if (!model) return true;
+		// Pi virtual models (`api === "pi-virtual"`) resolve asynchronously after
+		// `session_before_compact`: leave them uncapped here so non-Antigravity
+		// routes keep full native activity. A stream-json route then gets only
+		// `runTurnDriver`'s generic over-cap handling, which keeps the head of a
+		// single oversized compaction prompt rather than its tail.
+		if (model.api === "pi-virtual") return false;
+		return model.api === "agy-bridge" || (model.api === undefined && model.provider === "antigravity");
+	};
+	const enrichCompaction = (payload: unknown, explicitModel?: ModelRef, fromPrepare = false): void => {
+		if (!payload || typeof payload !== "object") return;
+		const ev = payload as {
+			preparation?: CompactionPreparationLike;
+			branchEntries?: readonly BranchEntryLike[];
+			customInstructions?: string;
+			model?: ModelRef;
+		};
+		if (!ev.preparation || !Array.isArray(ev.branchEntries)) return;
+		try {
+			// Apply the 25KB stream-json CLI drop cap only when the summarizer
+			// actually routes through agy stream-json. Virtual models defer that
+			// enforcement to `runTurnDriver` once Pi resolves the physical route.
+			// History and split-turn prefix are separate requests, so each gets its
+			// own byte budget. On session_before_compact (which may run before a
+			// companion extension appends pruning instructions in bridge-first load
+			// order), reserve 512B extra headroom.
+			const summarizerModel = ev.model ?? explicitModel ?? activeModel;
+			const opts = usesStreamJsonTransport(summarizerModel)
+				? {
+						requestBudgetsBytes: streamJsonNativeBudgets(
+							ev.preparation,
+							ev.customInstructions,
+							STREAM_JSON_PROMPT_CAP - STREAM_JSON_PROMPT_MARGIN - (fromPrepare ? 0 : 512),
+						),
+					}
+				: {};
+			const { injected, filesAdded, omitted } = injectNativeEventsForCompaction(
+				ev.preparation,
+				ev.branchEntries,
+				opts,
+			);
+			if (injected > 0 || omitted > 0) {
+				fileLog.log("session-before-compact-native", { injected, filesAdded, omitted }, "info");
+			}
+		} catch (err) {
+			fileLog.log(
+				"session-before-compact-native-error",
+				{ error: err instanceof Error ? err.message : String(err) },
+				"warn",
+			);
+		}
+	};
+	// Listen on both the EventBus pre-compaction channel (for earlier-precedence
+	// compaction extensions that build their own working copy before calling
+	// compact()) and session_before_compact (for Pi's default compaction).
+	// Idempotent across both load orders so native events are projected once;
+	// kept active across /new and /resume (session_shutdown fires on session
+	// switches too).
+	pi.events?.on?.(COMPACTION_PREPARE_EVENT, (payload) => {
+		enrichCompaction(payload, undefined, true);
+	});
+	pi.on("session_before_compact", (event, ctx) => {
+		enrichCompaction(event, ctx?.model, false);
 	});
 	pi.on("session_compact", (_event, ctx) => {
 		try {
@@ -695,6 +776,7 @@ export default async function (pi: ExtensionAPI): Promise<void> {
 	// mid-session opens a fresh agy conversation on the next turn; the
 	// digest re-delivers pi-side context into it. UI only.
 	pi.on("model_select", (event, ctx) => {
+		activeModel = event.model;
 		try {
 			const msg = handoffToast({
 				api: event.model?.api,
