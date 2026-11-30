@@ -100,7 +100,9 @@ export interface AcpPermissionRequest {
 	toolCall?: { toolCallId?: string; kind?: string; title?: string };
 }
 
-export type AcpPermissionHandler = (req: AcpPermissionRequest) => Promise<string | null | undefined>;
+/** `signal` aborts once the request is answered without the handler
+ *  (cancel, park timeout, connection death): dismiss any dialog it opened. */
+export type AcpPermissionHandler = (req: AcpPermissionRequest, signal: AbortSignal) => Promise<string | null | undefined>;
 
 /** Tool identity of a permission request for the log: kind, redacted title,
  *  toolCallId and field names only (no raw input, so no file contents). */
@@ -225,7 +227,7 @@ export class AcpConnection {
 
 		const rpc = new JsonRpcSession({
 			send: (frame) => this.#write(frame),
-			onRequest: (method, params) => this.#onServerRequest(method, params),
+			onRequest: async (method, params) => this.alive ? this.#onServerRequest(method, params) : undefined,
 			onNotification: (method, params) => this.#onNotification(method, params),
 			onParseError: (line) => this.#opts.log("parse-error", { line }),
 			onOverflow: (detail) => {
@@ -249,7 +251,9 @@ export class AcpConnection {
 		});
 		this.#rpc = rpc;
 
-		child.stdout?.on("data", (chunk: string) => rpc.feed(chunk));
+		child.stdout?.on("data", (chunk: string) => {
+			if (this.alive) rpc.feed(chunk);
+		});
 		child.stderr?.on("data", (chunk: string) => {
 			this.#stderrTail = (this.#stderrTail + chunk).slice(-8192);
 		});
@@ -400,7 +404,7 @@ export class AcpConnection {
 	cancel(sessionId: string): void {
 		if (!this.#rpc || !this.alive) throw new Error("ACP connection is not running");
 		this.#rpc.notify("session/cancel", { sessionId });
-		for (const cancel of [...this.#permissionPending]) cancel();
+		this.#cancelPermissions();
 	}
 
 	async closeSession(sessionId: string): Promise<void> {
@@ -454,6 +458,7 @@ export class AcpConnection {
 			return Promise.resolve({ outcome: { outcome: "selected", optionId: remembered } });
 		}
 		const parkMs = this.#opts.permissionParkMs ?? PERMISSION_PARK_MS;
+		const dismiss = new AbortController();
 		return new Promise((resolve) => {
 			let timer: NodeJS.Timeout | undefined;
 			// First settle wins: a late dialog answer after a timeout/deny must
@@ -472,6 +477,7 @@ export class AcpConnection {
 						? { outcome: { outcome: "selected", optionId } }
 						: { outcome: { outcome: "cancelled" } },
 				);
+				dismiss.abort();
 			};
 			const settleDeny = (): void => settle(denyId, "dialog-deny");
 			const settleCancel = (): void => settle(undefined, "cancel");
@@ -481,7 +487,7 @@ export class AcpConnection {
 			}, parkMs);
 			this.#permissionPending.add(settleCancel);
 			Promise.resolve()
-				.then(() => handler(params))
+				.then(() => settled ? undefined : handler(params, dismiss.signal))
 				.then((picked) => {
 					if (settled) return;
 					const chosen = picked != null ? options.find((o) => o.optionId === picked) : undefined;
@@ -568,6 +574,7 @@ export class AcpConnection {
 		if (this.#killed) return;
 		this.#killed = true;
 		this.abortAll("connection killed");
+		this.#cancelPermissions();
 		const child = this.#child;
 		if (!child || this.#exited) return;
 		this.#opts.log("kill", { pid: child.pid ?? "?" });
@@ -592,14 +599,14 @@ export class AcpConnection {
 	#finish(reason: string, code: number | null = null, signal: NodeJS.Signals | null = null): void {
 		if (this.#exited) return;
 		this.#exited = true;
-		// Pending permission dialogs must not outlive the connection: cancel them
-		// so their replies race the teardown instead of hanging the server.
-		const pendings = [...this.#permissionPending];
-		this.#permissionPending.clear();
-		for (const deny of pendings) deny();
 		this.abortAll(`connection exited: ${reason || "process gone"}`);
+		this.#cancelPermissions();
 		this.#releaseHome();
 		this.#opts.onExit({ code, signal, stderrTail: redactText(this.#stderrTail) });
+	}
+
+	#cancelPermissions(): void {
+		for (const cancel of this.#permissionPending) cancel();
 	}
 
 	#releaseHome(): void {
